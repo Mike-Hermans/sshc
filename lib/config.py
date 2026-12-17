@@ -1,78 +1,135 @@
 import os
-import sys
+import re
+import shlex
+
+
+DIRECTIVE = re.compile(r'^\s*([^\s=#]+)\s*(?:=\s*|\s+)(.*?)\s*$')
+PARAMETERS = {
+    name.lower(): name
+    for name in ('Host', 'HostName', 'User', 'IdentityFile', 'Port', 'ProxyJump')
+}
+
+
+def directive(line):
+    match = DIRECTIVE.match(line)
+    if not match:
+        return None, None
+    return match.group(1).lower(), match.group(2)
+
 
 class Config:
-    config = False
     path = os.path.expanduser('~/.ssh/')
 
     def __init__(self):
-        self.config = self.get_config_file()
+        with open(os.path.join(self.path, 'config'), encoding='utf-8') as config:
+            lines = config.readlines()
 
-    # Converts the config file into an easy to work with array
-    def get_config_file(self):
-        try:
-            config = open(self.path + 'config')
-        except:
-            print("Could not open %sconfig file" % self.path)
-            sys.exit(1)
-        hosts = []
-        host = {}
-        for line in config.read().splitlines():
-            # If line is empty, create new host
-            if not line:
-                hosts.append(host)
-                host = {}
-                continue
+        self.preamble = []
+        self.blocks = []
+        current = self.preamble
+        for line in lines:
+            key, value = directive(line)
+            if key in ('host', 'match'):
+                current = []
+                self.blocks.append(current)
+            current.append(line)
 
-            value = line.split()
-            host[value[0]] = value[1]
-        config.close()
-        return hosts
+    def _host_names(self, block):
+        key, value = directive(block[0])
+        if key != 'host':
+            return []
+        return shlex.split(value, comments=True)
 
-    # Returns the config
+    def _find_host(self, host):
+        for block in self.blocks:
+            if host.lower() in (name.lower() for name in self._host_names(block)):
+                return block
+        return None
+
+    def _values(self, block):
+        values = {}
+        for line in block:
+            key, value = directive(line)
+            if key:
+                name = PARAMETERS.get(key, key)
+                if name not in values:
+                    values[name] = value
+        return values
+
     def read(self):
-        return self.config
+        return [self._values(block) for block in self.blocks if self._host_names(block)]
 
-    # Returns a single host
     def get_host(self, host):
-        for config in self.config:
-            if config['Host'] == host:
-                return config
-        return False
+        block = self._find_host(host)
+        return self._values(block) if block else None
 
-    # Adds a host to the array
     def add_host(self, host):
-        self.config.append(host)
+        if self.blocks:
+            last = self.blocks[-1]
+        else:
+            last = self.preamble
+        if last and not last[-1].endswith('\n'):
+            last[-1] += '\n'
+        if last and last[-1].strip():
+            last.append('\n')
+        self.blocks.append(['%s %s\n' % item for item in host.items()] + ['\n'])
 
-    # Removes the host from the array
     def remove_host(self, host):
-        for config in self.config:
-            if config['Host'] == host:
-                self.config.remove(config)
+        block = self._find_host(host)
+        if len(self._host_names(block)) != 1:
+            raise ValueError('Cannot remove a shared Host entry; edit it manually')
+        index = self.blocks.index(block)
+        previous = self.blocks[index - 1] if index else self.preamble
+        previous.extend(line for line in block[1:]
+                        if not line.strip() or line.lstrip().startswith('#'))
+        self.blocks.remove(block)
 
-    # Update or add an value to Host
     def update_host(self, host, parameter, value):
-        for config in self.config:
-            if config['Host'] == host:
-                # If value is False, unset the key
-                if value is False:
-                    del config[parameter]
-                    return
-                if parameter == 'IdentityFile':
-                    value = '~/.ssh/' + value
-                config[parameter] = value
+        block = self._find_host(host)
+        if len(self._host_names(block)) != 1:
+            raise ValueError('Cannot update a shared Host entry; edit it manually')
+        indices = [i for i, line in enumerate(block)
+                   if directive(line)[0] == parameter.lower()]
+        if value is False:
+            if not indices:
+                raise ValueError("Parameter '%s' is not set for host %s" % (parameter, host))
+            for index in reversed(indices):
+                del block[index]
+        elif indices:
+            block[indices[0]] = '%s %s\n' % (parameter, value)
+        else:
+            if not block[-1].endswith('\n'):
+                block[-1] += '\n'
+            block.append('%s %s\n' % (parameter, value))
 
-    # Reorder config file alphabetically based on Host
     def sort_config(self):
-        self.config = sorted(self.config, key=lambda k: k['Host'])
+        # Pattern and Match blocks are boundaries: moving them can change precedence.
+        def sortable(block):
+            names = self._host_names(block)
+            return len(names) == 1 and not any(c in names[0] for c in '*?!')
 
-    # Saves the array to the file
+        start = 0
+        while start < len(self.blocks):
+            if not sortable(self.blocks[start]):
+                start += 1
+                continue
+            end = start
+            while end < len(self.blocks) and sortable(self.blocks[end]):
+                end += 1
+            names = [self._host_names(block)[0].lower() for block in self.blocks[start:end]]
+            if len(names) != len(set(names)):
+                raise ValueError('Cannot sort duplicate Host entries without changing precedence')
+            self.blocks[start:end] = sorted(
+                self.blocks[start:end], key=lambda block: self._host_names(block)[0].lower()
+            )
+            start = end
+
     def save(self):
-        with open(self.path + 'config', 'w') as config_file:
-            for host in self.config:
-                config_file.write("Host %s\n" % host.pop('Host', None))
-                for value in host:
-                    config_file.write("%s %s\n" % (value, host[value]))
-
-                # When a dict or 'block' is finished, add an extra newline
-                config_file.write("\n")
+        with open(os.path.join(self.path, 'config'), 'w', encoding='utf-8') as config:
+            config.writelines(self.preamble)
+            if self.preamble and self.blocks and not self.preamble[-1].endswith('\n'):
+                config.write('\n')
+            for index, block in enumerate(self.blocks):
+                config.writelines(block)
+                if index + 1 < len(self.blocks) and not block[-1].endswith('\n'):
+                    config.write('\n')
